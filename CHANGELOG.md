@@ -35,6 +35,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `parallelize` of its problem's `CostFunction` returns `true`, and its
   `bulk_cost` returns the error of the first failing point in the order of the
   points, whatever the order in which the threads score them.
+- The `LatinHypercube` initialization of `ParticleSwarm` draws a Latin
+  hypercube: each coordinate is split into as many intervals as particles, and
+  each interval of each coordinate holds one particle, in an order of its own.
+  It used to draw one number per particle and place every particle on the
+  diagonal of the box, from the lower bound to the upper one.
+- The `Gaussian` and `Cauchy` mutations of `ParticleSwarm` move a particle in a
+  random direction, a draw of each coordinate within its range, times a draw of
+  the distribution. They used to multiply the whole range by one number, so
+  that every step was parallel to the diagonal of the box. `ParticleSwarm` now
+  needs its parameter vector to implement `ArgminMul<P, P>` and `ArgminSignum`,
+  which the vectors of `argmin-math` do.
 
 ## [argmin-math unreleased]
 

@@ -36,7 +36,8 @@ use crate::core::{
     TerminationReason, TerminationStatus, KV,
 };
 use argmin_math::{
-    ArgminAdd, ArgminL2Norm, ArgminMinMax, ArgminMul, ArgminRandom, ArgminSub, ArgminZeroLike,
+    ArgminAdd, ArgminL2Norm, ArgminMinMax, ArgminMul, ArgminRandom, ArgminSignum, ArgminSub,
+    ArgminZeroLike,
 };
 #[cfg(feature = "rand")]
 use rand::Rng;
@@ -54,7 +55,9 @@ pub enum InitializationStrategy {
     /// Standard uniform random initialization (default)
     #[default]
     UniformRandom,
-    /// Latin Hypercube Sampling - ensures uniform distribution across search space
+    /// Latin Hypercube Sampling: each coordinate is divided into as many equal intervals as
+    /// there are particles, every interval holds one particle, and the intervals of the
+    /// coordinates are matched by independent random permutations
     LatinHypercube,
     /// Opposition-Based Learning - generates both random and opposite positions, selects best
     OppositionBased,
@@ -202,8 +205,11 @@ struct ImprovementStop<F> {
 ///
 /// Mutation helps escape local optima and can be configured via
 /// [`with_mutation`](`ParticleSwarm::with_mutation`) \[9, 10\]. Strategies include `None`
-/// (default), `Gaussian`, or `Cauchy` distributions. The mutation can be applied to
-/// `GlobalBestOnly`, `AllParticles`, or `BelowAverage` particles.
+/// (default), `Gaussian`, or `Cauchy` distributions. The distribution gives the length of the
+/// step, as a fraction of the size of the search box, and its direction is drawn at random:
+/// the step of coordinate `k` is `length * u_k * (max_k - min_k)`, with `u_k` uniform on
+/// `[-1, 1]`. The mutation can be applied to `GlobalBestOnly`, `AllParticles`, or
+/// `BelowAverage` particles.
 ///
 /// ### Velocity Control
 ///
@@ -1132,30 +1138,39 @@ where
         match self.mutation_strategy {
             MutationStrategy::None => position.clone(),
             MutationStrategy::Gaussian(sigma) => {
-                let normal = Normal::new(0.0, sigma).unwrap();
-                let mut mutated = position.clone();
-
-                // Apply Gaussian perturbation
-                let perturbation =
-                    range.mul(&F::from_f64(normal.sample(&mut self.rng_generator)).unwrap());
-                mutated = mutated.add(&perturbation);
-
-                // Clamp to bounds
+                let length = Normal::new(0.0, sigma)
+                    .unwrap()
+                    .sample(&mut self.rng_generator);
+                let mutated = position.add(&Self::mutation_step(
+                    &mut self.rng_generator,
+                    &range,
+                    length,
+                ));
                 P::min(&P::max(&mutated, min), max)
             }
             MutationStrategy::Cauchy(scale) => {
-                let cauchy = Cauchy::new(0.0, scale).unwrap();
-                let mut mutated = position.clone();
-
-                // Apply Cauchy perturbation
-                let perturbation =
-                    range.mul(&F::from_f64(cauchy.sample(&mut self.rng_generator)).unwrap());
-                mutated = mutated.add(&perturbation);
-
-                // Clamp to bounds
+                let length = Cauchy::new(0.0, scale)
+                    .unwrap()
+                    .sample(&mut self.rng_generator);
+                let mutated = position.add(&Self::mutation_step(
+                    &mut self.rng_generator,
+                    &range,
+                    length,
+                ));
                 P::min(&P::max(&mutated, min), max)
             }
         }
+    }
+
+    /// The step of a mutation of `length` drawn from its distribution
+    ///
+    /// The step of coordinate `k` is `length * u_k * (max_k - min_k)`, with every `u_k` uniform
+    /// on `[-1, 1]` and drawn on its own. One length for the whole step, but a direction drawn
+    /// at random: a step of `length` along `max - min` would move every particle parallel to
+    /// the diagonal of the search box.
+    fn mutation_step(rng: &mut R, range: &P, length: f64) -> P {
+        let direction = P::rand_from_range(&range.mul(&float!(-1.0)), range, rng);
+        direction.mul(&F::from_f64(length).unwrap())
     }
 
     /// Apply velocity mutation for near-zero velocity
@@ -1197,7 +1212,7 @@ where
         problem: &mut Problem<O>,
     ) -> Result<Vec<Particle<P, F>>, Error>
     where
-        P: ArgminAdd<P, P>,
+        P: ArgminAdd<P, P> + ArgminMul<P, P> + ArgminSignum,
     {
         let (mut positions, velocities) = self.initialize_positions_and_velocities();
 
@@ -1301,8 +1316,51 @@ where
         Ok(())
     }
 
+    /// Latin Hypercube Sampling of `n` positions between `min` and `min + delta`
+    ///
+    /// Each coordinate is divided into `n` intervals of width `delta / n`, and every interval
+    /// holds the coordinate of one position. The interval of a position is drawn on its own in
+    /// each coordinate: it is the rank of the position among `n` uniform draws of that
+    /// coordinate, a random permutation of `0..n` for every coordinate. `P` gives no access to
+    /// its elements, so the rank is counted with the sign of the differences,
+    /// `rank_i = (n - 1 + sum_{j != i} sign(r_i - r_j)) / 2`, and the position is
+    /// `min + delta * (rank_i + u_i) / n`, with `u_i` uniform on `[0, 1]` in every coordinate.
+    /// A coordinate with `delta = 0` stays at `min`.
+    fn latin_hypercube(rng: &mut R, n: usize, min: &P, delta: &P) -> Vec<P>
+    where
+        P: ArgminMul<P, P> + ArgminSignum,
+    {
+        let zero = delta.zero_like();
+        let draws: Vec<P> = (0..n)
+            .map(|_| P::rand_from_range(&zero, delta, rng))
+            .collect();
+        let n_f = F::from_usize(n).unwrap();
+        // delta * (n - 1) / (2 n): the rank of a position with as many draws below as above
+        let middle = delta.mul(&((n_f - float!(1.0)) / (float!(2.0) * n_f)));
+        (0..n)
+            .map(|i| {
+                let signs = draws
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .fold(zero.clone(), |sum, (_, draw)| {
+                        sum.add(&draws[i].sub(draw).signum())
+                    });
+                // delta * rank_i / n
+                let start =
+                    middle.add(&delta.mul(&signs).mul(&(float!(1.0) / (float!(2.0) * n_f))));
+                // delta * u_i / n
+                let offset = P::rand_from_range(&zero, delta, rng).mul(&(float!(1.0) / n_f));
+                min.add(&start).add(&offset)
+            })
+            .collect()
+    }
+
     /// Initializes positions and velocities for all particles
-    fn initialize_positions_and_velocities(&mut self) -> (Vec<P>, Vec<P>) {
+    fn initialize_positions_and_velocities(&mut self) -> (Vec<P>, Vec<P>)
+    where
+        P: ArgminMul<P, P> + ArgminSignum,
+    {
         let (min, max) = &self.bounds;
         let delta = max.sub(min);
         let delta_neg = delta.mul(&float!(-1.0));
@@ -1316,26 +1374,7 @@ where
                     .collect()
             }
             InitializationStrategy::LatinHypercube => {
-                // Latin Hypercube Sampling initialization
-                // Divide each dimension into num_particles intervals and sample once from each
-                let n = self.num_particles;
-                let interval_size = float!(1.0) / F::from_usize(n).unwrap();
-
-                (0..n)
-                    .map(|i| {
-                        // For each particle, generate position using LHS principle
-                        // Sample from interval [i/n, (i+1)/n] and map to [min, max]
-                        let interval_start = F::from_usize(i).unwrap() * interval_size;
-                        let random_offset = F::from_f64(self.rng_generator.random::<f64>())
-                            .unwrap()
-                            * interval_size;
-                        let t = interval_start + random_offset; // t in [i/n, (i+1)/n]
-
-                        // Linear interpolation: position = min + t * (max - min)
-                        let scaled_delta = delta.mul(&t);
-                        min.add(&scaled_delta)
-                    })
-                    .collect()
+                Self::latin_hypercube(&mut self.rng_generator, self.num_particles, min, &delta)
             }
         };
 
@@ -1371,7 +1410,9 @@ where
         + ArgminZeroLike
         + ArgminRandom
         + ArgminMinMax
-        + ArgminL2Norm<F>,
+        + ArgminL2Norm<F>
+        + ArgminMul<P, P>
+        + ArgminSignum,
     F: ArgminFloat,
     R: Rng,
 {
@@ -2794,5 +2835,87 @@ mod tests {
             state.get_best_cost().to_ne_bytes(),
             f64::INFINITY.to_ne_bytes()
         );
+    }
+
+    type VecSwarm = ParticleSwarm<Vec<f64>, f64, rand::rngs::StdRng>;
+
+    fn seeded_rng() -> rand::rngs::StdRng {
+        use rand::SeedableRng;
+        rand::rngs::StdRng::seed_from_u64(1729)
+    }
+
+    fn lhs_positions(lower: &[f64], upper: &[f64], n: usize) -> Vec<Vec<f64>> {
+        let (lower, upper) = (lower.to_vec(), upper.to_vec());
+        VecSwarm::latin_hypercube(&mut seeded_rng(), n, &lower, &upper.sub(&lower))
+    }
+
+    #[test]
+    fn test_latin_hypercube_has_one_position_in_each_interval_of_each_coordinate() {
+        let lower = vec![-1.0, 0.0, 10.0, 1e-5];
+        let upper = vec![1.0, 8.0, 84.0, 1.0];
+        let n = 50;
+        let positions = lhs_positions(&lower, &upper, n);
+        assert_eq!(positions.len(), n);
+        for k in 0..lower.len() {
+            let width = (upper[k] - lower[k]) / n as f64;
+            let mut intervals: Vec<usize> = positions
+                .iter()
+                .map(|x| {
+                    assert!(x[k] >= lower[k] && x[k] <= upper[k]);
+                    (((x[k] - lower[k]) / width).floor() as usize).min(n - 1)
+                })
+                .collect();
+            intervals.sort_unstable();
+            assert_eq!(intervals, (0..n).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn test_latin_hypercube_positions_are_not_on_the_diagonal() {
+        let lower = vec![0.0, 0.0, 0.0];
+        let upper = vec![1.0, 1.0, 1.0];
+        let n = 50;
+        let positions = lhs_positions(&lower, &upper, n);
+        // On the diagonal the coordinates of a position fall in the same interval. With
+        // independent permutations that happens for about one position in 2,500.
+        let on_diagonal = positions
+            .iter()
+            .filter(|x| {
+                let interval = |v: f64| ((v * n as f64).floor() as usize).min(n - 1);
+                interval(x[0]) == interval(x[1]) && interval(x[1]) == interval(x[2])
+            })
+            .count();
+        assert!(on_diagonal <= 1, "{on_diagonal} positions on the diagonal");
+        // The coordinates are uncorrelated across the positions.
+        let mean = |k: usize| positions.iter().map(|x| x[k]).sum::<f64>() / n as f64;
+        let (m0, m1) = (mean(0), mean(1));
+        let cov: f64 = positions.iter().map(|x| (x[0] - m0) * (x[1] - m1)).sum();
+        let var = |k: usize, m: f64| positions.iter().map(|x| (x[k] - m).powi(2)).sum::<f64>();
+        let correlation = cov / (var(0, m0) * var(1, m1)).sqrt();
+        assert!(correlation.abs() < 0.5, "correlation {correlation}");
+    }
+
+    #[test]
+    fn test_latin_hypercube_keeps_a_coordinate_of_zero_width_at_its_bound() {
+        let lower = vec![0.0, 3.0];
+        let upper = vec![1.0, 3.0];
+        for x in lhs_positions(&lower, &upper, 10) {
+            assert_eq!(x[1], 3.0);
+        }
+    }
+
+    #[test]
+    fn test_mutation_steps_are_not_parallel_to_the_diagonal() {
+        let lower = vec![0.0, 0.0, 0.0];
+        let upper = vec![1.0, 2.0, 4.0];
+        let range = upper.sub(&lower);
+        let mut rng = seeded_rng();
+        for _ in 0..20 {
+            let step = VecSwarm::mutation_step(&mut rng, &range, 0.3);
+            // Parallel to the diagonal the step of every coordinate over its range is the same.
+            let ratios: Vec<f64> = step.iter().zip(&range).map(|(s, r)| s / r).collect();
+            assert!(ratios.iter().all(|r| r.abs() <= 0.3));
+            assert!((ratios[0] - ratios[1]).abs() > 1e-12 || (ratios[1] - ratios[2]).abs() > 1e-12);
+        }
     }
 }
